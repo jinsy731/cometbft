@@ -77,6 +77,12 @@ type State struct {
 	// store blocks and commits
 	blockStore sm.BlockStore
 
+	// delayedVotePool stores precommits that arrive after timeout_commit has
+	// elapsed. These votes are not part of the canonical LastCommit, but can be
+	// forwarded later through a deterministic application-level mechanism for
+	// deferred liveness accounting.
+	delayedVotePool *delayedVotePool
+
 	// create and execute blocks
 	blockExec *sm.BlockExecutor
 
@@ -150,10 +156,15 @@ func NewState(
 	evpool evidencePool,
 	options ...StateOption,
 ) *State {
+	if blockExec != nil && config != nil {
+		blockExec.SetDelayedPrecommitEvaluationDelayBlocks(config.DelayedPrecommitEvaluationDelayBlocks)
+	}
+
 	cs := &State{
 		config:           config,
 		blockExec:        blockExec,
 		blockStore:       blockStore,
+		delayedVotePool:  newDelayedVotePool(state.ChainID),
 		txNotifier:       txNotifier,
 		peerMsgQueue:     make(chan msgInfo, msgQueueSize),
 		internalMsgQueue: make(chan msgInfo, msgQueueSize),
@@ -640,6 +651,98 @@ func (cs *State) votesFromSeenCommit(state sm.State) (*types.VoteSet, error) {
 	return vs, nil
 }
 
+func (cs *State) tryAddDelayedPrecommit(vote *types.Vote) (bool, error) {
+	if cs.delayedVotePool == nil || vote == nil || vote.Type != cmtproto.PrecommitType {
+		return false, nil
+	}
+	delayBlocks := cs.delayedPrecommitEvaluationDelayBlocks()
+	if delayBlocks <= 0 {
+		return false, nil
+	}
+
+	// The pool implements a bounded grace period keyed by target height. Extending
+	// liveness evaluation from N-2 to N-3/N-4 increases the retained height range
+	// without changing the storage shape.
+	if vote.Height > cs.Height-1 || vote.Height < minDelayedPrecommitHeight(cs.Height, delayBlocks) {
+		return false, nil
+	}
+
+	commit := cs.blockStore.LoadSeenCommit(vote.Height)
+	if commit == nil {
+		commit = cs.blockStore.LoadBlockCommit(vote.Height)
+	}
+	if commit == nil {
+		cs.Logger.Debug("delayed precommit ignored; committed block proof is not available", "vote_height", vote.Height)
+		return false, nil
+	}
+
+	vals, err := cs.blockExec.Store().LoadValidators(vote.Height)
+	if err != nil {
+		return false, fmt.Errorf("failed to load validator set for delayed precommit at height %d: %w", vote.Height, err)
+	}
+
+	added, err := cs.delayedVotePool.Add(vote, commit, vals)
+	if err != nil {
+		return false, err
+	}
+	if added {
+		cs.Logger.Debug(
+			"recorded delayed precommit",
+			"vote_height", vote.Height,
+			"vote_round", vote.Round,
+			"validator", vote.ValidatorAddress.String(),
+		)
+	}
+	return added, nil
+}
+
+func (cs *State) delayedPrecommits(height int64) []types.Vote {
+	if cs.delayedVotePool == nil {
+		return nil
+	}
+	return cs.delayedVotePool.Votes(height)
+}
+
+func (cs *State) delayedPrecommitEvaluationDelayBlocks() int64 {
+	if cs.config == nil {
+		return 0
+	}
+	return cs.config.DelayedPrecommitEvaluationDelayBlocks
+}
+
+func (cs *State) delayedPrecommitProposalTxs() ([]types.Tx, error) {
+	delayBlocks := cs.delayedPrecommitEvaluationDelayBlocks()
+	if delayBlocks <= 0 {
+		return nil, nil
+	}
+
+	minTargetHeight := minDelayedPrecommitHeight(cs.Height, delayBlocks)
+	maxTargetHeight := cs.Height - 1
+	txs := make([]types.Tx, 0)
+	for targetHeight := minTargetHeight; targetHeight <= maxTargetHeight; targetHeight++ {
+		if targetHeight <= 0 {
+			continue
+		}
+
+		votes := cs.delayedPrecommits(targetHeight)
+		if len(votes) == 0 {
+			continue
+		}
+
+		tx, err := types.MakeDelayedPrecommitTx(targetHeight, votes)
+		if err != nil {
+			return nil, err
+		}
+		cs.Logger.Debug(
+			"including delayed precommit proof transaction",
+			"target_height", targetHeight,
+			"vote_count", len(votes),
+		)
+		txs = append(txs, tx)
+	}
+	return txs, nil
+}
+
 // Updates State and increments height to match that of state.
 // The round becomes 0 and cs.Step becomes cstypes.RoundStepNewHeight.
 func (cs *State) updateToState(state sm.State) {
@@ -716,6 +819,9 @@ func (cs *State) updateToState(state sm.State) {
 	// RoundState fields
 	cs.updateHeight(height)
 	cs.updateRoundStep(0, cstypes.RoundStepNewHeight)
+	if cs.delayedVotePool != nil {
+		cs.delayedVotePool.PruneBelow(minDelayedPrecommitHeight(height, cs.delayedPrecommitEvaluationDelayBlocks()))
+	}
 
 	if cs.CommitTime.IsZero() {
 		// "Now" makes it easier to sync up dev nodes.
@@ -1347,7 +1453,12 @@ func (cs *State) createProposalBlock(ctx context.Context) (*types.Block, error) 
 
 	proposerAddr := cs.privValidatorPubKey.Address()
 
-	ret, err := cs.blockExec.CreateProposalBlock(ctx, cs.Height, cs.state, lastExtCommit, proposerAddr)
+	delayedPrecommitTxs, err := cs.delayedPrecommitProposalTxs()
+	if err != nil {
+		return nil, err
+	}
+
+	ret, err := cs.blockExec.CreateProposalBlock(ctx, cs.Height, cs.state, lastExtCommit, proposerAddr, delayedPrecommitTxs...)
 	if err != nil {
 		panic(err)
 	}
@@ -2192,7 +2303,14 @@ func (cs *State) addVote(vote *types.Vote, peerID p2p.ID) (added bool, err error
 	// These come in while we wait timeoutCommit
 	if vote.Height+1 == cs.Height && vote.Type == cmtproto.PrecommitType {
 		if cs.Step != cstypes.RoundStepNewHeight {
-			// Late precommit at prior height is ignored
+			added, err = cs.tryAddDelayedPrecommit(vote)
+			if added || err != nil {
+				return added, err
+			}
+
+			// Late precommit at prior height is ignored by canonical
+			// LastCommit. If it is eligible for the delayed vote pool, it has
+			// already been recorded above.
 			cs.Logger.Debug("precommit vote came in after commit timeout and has been ignored", "vote", vote)
 			return added, err
 		}
@@ -2221,6 +2339,13 @@ func (cs *State) addVote(vote *types.Vote, peerID p2p.ID) (added bool, err error
 		}
 
 		return added, err
+	}
+
+	if vote.Height < cs.Height && vote.Type == cmtproto.PrecommitType {
+		added, err = cs.tryAddDelayedPrecommit(vote)
+		if added || err != nil {
+			return added, err
+		}
 	}
 
 	// Height mismatch is ignored.

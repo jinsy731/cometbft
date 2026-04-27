@@ -585,6 +585,10 @@ double_sign_check_height = {{ .Consensus.DoubleSignCheckHeight }}
 # Make progress as soon as we have all the precommits (as if TimeoutCommit = 0)
 skip_timeout_commit = {{ .Consensus.SkipTimeoutCommit }}
 
+# Additional blocks to defer liveness accounting for late precommit proofs.
+# 0 disables delayed-precommit proof collection, 1 evaluates N-2, 2 evaluates N-3, etc.
+delayed_precommit_evaluation_delay_blocks = {{ .Consensus.DelayedPrecommitEvaluationDelayBlocks }}
+
 # EmptyBlocks mode and possible interval between empty blocks
 create_empty_blocks = {{ .Consensus.CreateEmptyBlocks }}
 create_empty_blocks_interval = "{{ .Consensus.CreateEmptyBlocksInterval }}"

@@ -50,6 +50,11 @@ type BlockExecutor struct {
 
 	// blockTimeTolerance is the maximum allowed difference between proposed block time and wall clock.
 	blockTimeTolerance time.Duration
+
+	// delayedPrecommitEvaluationDelayBlocks is the configured application
+	// liveness delay. It is used to validate consensus-reserved delayed
+	// precommit proof transactions in proposed/committed blocks.
+	delayedPrecommitEvaluationDelayBlocks int64
 }
 
 type BlockExecutorOption func(executor *BlockExecutor)
@@ -64,6 +69,16 @@ func BlockExecutorWithBlockTimeTolerance(d time.Duration) BlockExecutorOption {
 	return func(blockExec *BlockExecutor) {
 		blockExec.blockTimeTolerance = d
 	}
+}
+
+func BlockExecutorWithDelayedPrecommitEvaluationDelayBlocks(delayBlocks int64) BlockExecutorOption {
+	return func(blockExec *BlockExecutor) {
+		blockExec.delayedPrecommitEvaluationDelayBlocks = delayBlocks
+	}
+}
+
+func (blockExec *BlockExecutor) SetDelayedPrecommitEvaluationDelayBlocks(delayBlocks int64) {
+	blockExec.delayedPrecommitEvaluationDelayBlocks = delayBlocks
 }
 
 // NewBlockExecutor returns a new BlockExecutor with a NopEventBus.
@@ -117,6 +132,7 @@ func (blockExec *BlockExecutor) CreateProposalBlock(
 	state State,
 	lastExtCommit *types.ExtendedCommit,
 	proposerAddr []byte,
+	injectedTxs ...types.Tx,
 ) (*types.Block, error) {
 	maxBytes := state.ConsensusParams.Block.MaxBytes
 	emptyMaxBytes := maxBytes == -1
@@ -130,9 +146,28 @@ func (blockExec *BlockExecutor) CreateProposalBlock(
 
 	// Fetch a limited amount of valid txs
 	maxDataBytes := types.MaxDataBytes(maxBytes, evSize, state.Validators.Size())
+	selectedInjectedTxs := make([]types.Tx, 0, len(injectedTxs))
+	injectedTxsSize := int64(0)
+	for _, tx := range injectedTxs {
+		txSize := types.ComputeProtoSizeForTxs([]types.Tx{tx})
+		if injectedTxsSize+txSize > maxDataBytes {
+			blockExec.logger.Warn(
+				"skipping injected proposal transaction; block data budget exhausted",
+				"tx_size", txSize,
+				"injected_txs_size", injectedTxsSize,
+				"max_data_bytes", maxDataBytes,
+			)
+			continue
+		}
+		selectedInjectedTxs = append(selectedInjectedTxs, tx)
+		injectedTxsSize += txSize
+	}
+
 	maxReapBytes := maxDataBytes
 	if emptyMaxBytes {
 		maxReapBytes = -1
+	} else {
+		maxReapBytes -= injectedTxsSize
 	}
 
 	txs := blockExec.mempool.ReapMaxBytesMaxGas(maxReapBytes, maxGas)
@@ -144,7 +179,7 @@ func (blockExec *BlockExecutor) CreateProposalBlock(
 	rpp, err := blockExec.proxyApp.PrepareProposal(
 		ctx,
 		&abci.RequestPrepareProposal{
-			MaxTxBytes:         maxDataBytes,
+			MaxTxBytes:         maxDataBytes - injectedTxsSize,
 			Txs:                block.Txs.ToSliceOfBytes(),
 			LocalLastCommit:    buildExtendedCommitInfoFromStore(lastExtCommit, blockExec.store, state.InitialHeight, state.ConsensusParams.ABCI),
 			Misbehavior:        block.Evidence.Evidence.ToABCI(),
@@ -166,7 +201,9 @@ func (blockExec *BlockExecutor) CreateProposalBlock(
 		return nil, err
 	}
 
-	txl := types.ToTxs(rpp.Txs)
+	txl := make(types.Txs, 0, len(selectedInjectedTxs)+len(rpp.Txs))
+	txl = append(txl, selectedInjectedTxs...)
+	txl = append(txl, types.ToTxs(rpp.Txs)...)
 	if err := txl.Validate(maxDataBytes); err != nil {
 		return nil, err
 	}
@@ -228,10 +265,87 @@ func (blockExec *BlockExecutor) validateBlockAndCheckEvidence(state State, block
 		if err := validateBlock(state, block, append(opts, blockExec.withBlockTimeTolerance)...); err != nil {
 			return err
 		}
+		if err := blockExec.validateDelayedPrecommitTxs(state, block); err != nil {
+			return err
+		}
 		blockExec.setLastValidatedBlock(lastValidated, block)
 	}
 
 	return blockExec.evpool.CheckEvidence(block.Evidence.Evidence)
+}
+
+func (blockExec *BlockExecutor) validateDelayedPrecommitTxs(state State, block *types.Block) error {
+	minTargetHeight := block.Height - blockExec.delayedPrecommitEvaluationDelayBlocks - 1
+	maxTargetHeight := block.Height - 1
+	seenTargetHeights := make(map[int64]struct{})
+
+	for i, tx := range block.Txs {
+		delayedTx, ok, err := types.ParseDelayedPrecommitTx(tx)
+		if err != nil {
+			return fmt.Errorf("invalid delayed precommit tx at index %d: %w", i, err)
+		}
+		if !ok {
+			continue
+		}
+		if blockExec.delayedPrecommitEvaluationDelayBlocks <= 0 {
+			return fmt.Errorf("delayed precommit tx at index %d is not enabled", i)
+		}
+		if _, ok := seenTargetHeights[delayedTx.TargetHeight]; ok {
+			return fmt.Errorf("multiple delayed precommit txs for target height %d in block %d", delayedTx.TargetHeight, block.Height)
+		}
+		seenTargetHeights[delayedTx.TargetHeight] = struct{}{}
+		if delayedTx.TargetHeight < minTargetHeight || delayedTx.TargetHeight > maxTargetHeight {
+			return fmt.Errorf(
+				"delayed precommit tx target height %d is outside allowed range [%d, %d]",
+				delayedTx.TargetHeight,
+				minTargetHeight,
+				maxTargetHeight,
+			)
+		}
+
+		commit := blockExec.blockStore.LoadSeenCommit(delayedTx.TargetHeight)
+		if commit == nil {
+			commit = blockExec.blockStore.LoadBlockCommit(delayedTx.TargetHeight)
+		}
+		if commit == nil {
+			return fmt.Errorf("missing commit for delayed precommit target height %d", delayedTx.TargetHeight)
+		}
+
+		vals, err := blockExec.store.LoadValidators(delayedTx.TargetHeight)
+		if err != nil {
+			return fmt.Errorf("failed to load validators for delayed precommit target height %d: %w", delayedTx.TargetHeight, err)
+		}
+		voteSet := types.NewVoteSet(
+			state.ChainID,
+			delayedTx.TargetHeight,
+			commit.Round,
+			cmtproto.PrecommitType,
+			vals,
+		)
+		for voteIndex, vote := range delayedTx.Votes {
+			if vote.Type != cmtproto.PrecommitType {
+				return fmt.Errorf("delayed vote %d has unexpected type %s", voteIndex, vote.Type)
+			}
+			if vote.Height != delayedTx.TargetHeight {
+				return fmt.Errorf("delayed vote %d height %d does not match target height %d", voteIndex, vote.Height, delayedTx.TargetHeight)
+			}
+			if vote.Round != commit.Round {
+				return fmt.Errorf("delayed vote %d round %d does not match commit round %d", voteIndex, vote.Round, commit.Round)
+			}
+			if !vote.BlockID.IsZero() && !vote.BlockID.Equals(commit.BlockID) {
+				return fmt.Errorf("delayed vote %d block ID does not match committed block", voteIndex)
+			}
+
+			voteForLiveness := vote.Copy()
+			voteForLiveness.Extension = nil
+			voteForLiveness.ExtensionSignature = nil
+			if _, err := voteSet.AddVote(voteForLiveness); err != nil {
+				return fmt.Errorf("invalid delayed vote %d: %w", voteIndex, err)
+			}
+		}
+	}
+
+	return nil
 }
 
 func (blockExec *BlockExecutor) withBlockTimeTolerance(opts *blockValidationOptions) {
@@ -268,6 +382,9 @@ func (blockExec *BlockExecutor) ApplyBlock(
 	// safe to call with nil
 	if !lastValidated.HashesTo(block.Hash()) || block.Height != expectedHeight {
 		if err := validateBlock(state, block, blockExec.withBlockTimeTolerance); err != nil {
+			return state, ErrInvalidBlock(err)
+		}
+		if err := blockExec.validateDelayedPrecommitTxs(state, block); err != nil {
 			return state, ErrInvalidBlock(err)
 		}
 		blockExec.setLastValidatedBlock(lastValidated, block)

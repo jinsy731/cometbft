@@ -427,6 +427,7 @@ func NewNodeWithContext(
 		blockStore,
 		sm.BlockExecutorWithMetrics(smMetrics),
 		sm.BlockExecutorWithBlockTimeTolerance(config.Consensus.BlockTimeTolerance),
+		sm.BlockExecutorWithDelayedPrecommitEvaluationDelayBlocks(config.Consensus.DelayedPrecommitEvaluationDelayBlocks),
 	)
 
 	offlineStateSyncHeight := int64(0)

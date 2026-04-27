@@ -1252,6 +1252,13 @@ type ConsensusConfig struct {
 	// Make progress as soon as we have all the precommits (as if TimeoutCommit = 0)
 	SkipTimeoutCommit bool `mapstructure:"skip_timeout_commit"`
 
+	// DelayedPrecommitEvaluationDelayBlocks is the number of additional blocks
+	// to wait before application liveness accounting evaluates a block's
+	// precommit participation. 0 disables delayed-precommit proof collection,
+	// 1 evaluates N-2, 2 evaluates N-3, and so on. Applications that consume the
+	// delayed-precommit proof transaction must use the same delay.
+	DelayedPrecommitEvaluationDelayBlocks int64 `mapstructure:"delayed_precommit_evaluation_delay_blocks"`
+
 	// EmptyBlocks mode and possible interval between empty blocks
 	CreateEmptyBlocks         bool          `mapstructure:"create_empty_blocks"`
 	CreateEmptyBlocksInterval time.Duration `mapstructure:"create_empty_blocks_interval"`
@@ -1269,21 +1276,22 @@ type ConsensusConfig struct {
 // DefaultConsensusConfig returns a default configuration for the consensus service
 func DefaultConsensusConfig() *ConsensusConfig {
 	return &ConsensusConfig{
-		WalPath:                     filepath.Join(DefaultDataDir, "cs.wal", "wal"),
-		TimeoutPropose:              3000 * time.Millisecond,
-		TimeoutProposeDelta:         500 * time.Millisecond,
-		TimeoutPrevote:              1000 * time.Millisecond,
-		TimeoutPrevoteDelta:         500 * time.Millisecond,
-		TimeoutPrecommit:            1000 * time.Millisecond,
-		TimeoutPrecommitDelta:       500 * time.Millisecond,
-		TimeoutCommit:               1000 * time.Millisecond,
-		SkipTimeoutCommit:           false,
-		CreateEmptyBlocks:           true,
-		CreateEmptyBlocksInterval:   0 * time.Second,
-		PeerGossipSleepDuration:     100 * time.Millisecond,
-		PeerQueryMaj23SleepDuration: 2000 * time.Millisecond,
-		DoubleSignCheckHeight:       int64(0),
-		BlockTimeTolerance:          60 * time.Second,
+		WalPath:                               filepath.Join(DefaultDataDir, "cs.wal", "wal"),
+		TimeoutPropose:                        3000 * time.Millisecond,
+		TimeoutProposeDelta:                   500 * time.Millisecond,
+		TimeoutPrevote:                        1000 * time.Millisecond,
+		TimeoutPrevoteDelta:                   500 * time.Millisecond,
+		TimeoutPrecommit:                      1000 * time.Millisecond,
+		TimeoutPrecommitDelta:                 500 * time.Millisecond,
+		TimeoutCommit:                         1000 * time.Millisecond,
+		SkipTimeoutCommit:                     false,
+		DelayedPrecommitEvaluationDelayBlocks: 0,
+		CreateEmptyBlocks:                     true,
+		CreateEmptyBlocksInterval:             0 * time.Second,
+		PeerGossipSleepDuration:               100 * time.Millisecond,
+		PeerQueryMaj23SleepDuration:           2000 * time.Millisecond,
+		DoubleSignCheckHeight:                 int64(0),
+		BlockTimeTolerance:                    60 * time.Second,
 	}
 }
 
@@ -1373,6 +1381,9 @@ func (cfg *ConsensusConfig) ValidateBasic() error {
 	}
 	if cfg.TimeoutCommit < 0 {
 		return cmterrors.ErrNegativeField{Field: "timeout_commit"}
+	}
+	if cfg.DelayedPrecommitEvaluationDelayBlocks < 0 {
+		return cmterrors.ErrNegativeField{Field: "delayed_precommit_evaluation_delay_blocks"}
 	}
 	if cfg.CreateEmptyBlocksInterval < 0 {
 		return cmterrors.ErrNegativeField{Field: "create_empty_blocks_interval"}
