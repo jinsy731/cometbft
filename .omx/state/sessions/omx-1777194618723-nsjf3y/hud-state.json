@@ -1,0 +1,6 @@
+{
+  "last_turn_at": "2026-04-26T09:19:39.044Z",
+  "last_progress_at": "2026-04-26T09:19:39.044Z",
+  "turn_count": 1,
+  "last_agent_output": "이 워크트리 기준으로 보면, **`missing` 기준을 단순히 `n-1`에서 `n-2`로 늦추는 것만으로는 slashing 방지 효과가 거의 없습니다.**  \n결론적으로는 **C"
+}
